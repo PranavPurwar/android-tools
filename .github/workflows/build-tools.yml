@@ -23,7 +23,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl unzip zip python3
+          sudo apt-get install -y --no-install-recommends curl unzip zip python3 python3-lxml
 
       - name: Repackage build-tools (31+ including minor & canary) and generate repository2-3.xml
         env:
@@ -40,7 +40,7 @@ jobs:
           import shutil
           import subprocess
           import urllib.request
-          import xml.etree.ElementTree as ET
+          from lxml import etree as ET
 
           REPO = os.environ["GITHUB_REPOSITORY"]
           TAG = os.environ["RELEASE_TAG"]
@@ -116,8 +116,6 @@ jobs:
 
           # 2. Download Google's repository2-3.xml while preserving XML namespaces
           xml_bytes = http_get(GOOGLE_BASE + "repository2-3.xml")
-          for _, (prefix, uri) in ET.iterparse(io.BytesIO(xml_bytes), events=["start-ns"]):
-              ET.register_namespace(prefix, uri)
           root = ET.fromstring(xml_bytes)
 
           # 3. Repackage every build-tools;* with major >= MIN_MAJOR (stable, minor, rc, canary)
