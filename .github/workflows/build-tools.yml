@@ -1,4 +1,4 @@
-name: Build ARM64 glibc Android build-tools (31+ & Canary)
+name: Build ARM64 build-tools
 
 on:
   schedule:
