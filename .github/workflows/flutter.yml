@@ -82,10 +82,10 @@ jobs:
           export PATH="$PWD/../../depot_tools:$PATH"
 
           # release = Dart 'product' mode; profile = Dart 'release' mode
-          python3 tools/build.py --no-goma --mode=product --arch=arm64 gen_snapshot
-          python3 tools/build.py --no-goma --mode=release --arch=arm64 gen_snapshot
-          python3 tools/build.py --no-goma --mode=product --arch=x64 gen_snapshot
-          python3 tools/build.py --no-goma --mode=release --arch=x64 gen_snapshot
+          python3 tools/build.py --no-rbe --mode=product -a arm64 gen_snapshot
+          python3 tools/build.py --no-rbe --mode=release -a arm64 gen_snapshot
+          python3 tools/build.py --no-rbe --mode=product -a x64 gen_snapshot
+          python3 tools/build.py --no-rbe --mode=release -a x64 gen_snapshot
 
       - name: Install gen_snapshot into Flutter engine cache & verify
         run: |
