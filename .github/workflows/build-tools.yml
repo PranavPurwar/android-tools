@@ -29,7 +29,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MIN_MAJOR: ${{ inputs.min_major || '31' }}
-          RELEASE_TAG: arm64-build-tools
+          RELEASE_TAG: latest
         run: |
           python3 - <<'EOF'
           import hashlib
@@ -211,6 +211,12 @@ jobs:
       - name: Publish zips and repository2-3.xml to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: arm64-build-tools
-          name: ARM64 glibc Android build-tools (31+ & Canary)
-          files: dist/*
+          tag_name: latest
+          name: Android Build Tools (ARM)
+          make_latest: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          working_directory: dist
+          files: |
+            *.zip
+            repository2-3.xml
