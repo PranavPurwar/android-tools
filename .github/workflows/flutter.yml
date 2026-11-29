@@ -93,20 +93,34 @@ jobs:
           DART_OUT="$PWD/dart-workspace/sdk/out"
 
           install_snap() {
-            local src="$1"
+            local out_dir="$DART_OUT/$1"
             local dst_dir="$ENGINE_CACHE/$2/linux-arm64"
+            local src=""
+
+            while IFS= read -r candidate; do
+              if file "$candidate" | grep -q "ARM aarch64"; then
+                src="$candidate"
+                break
+              fi
+            done < <(find "$out_dir" -maxdepth 2 -type f -name "gen_snapshot")
+
+            if [ -z "$src" ]; then
+              echo "ERROR: No ARM64 gen_snapshot found in $out_dir"
+              find "$out_dir" -maxdepth 2 -name "gen_snapshot*" -exec file {} +
+              exit 1
+            fi
+
             mkdir -p "$dst_dir"
             cp "$src" "$dst_dir/gen_snapshot"
             chmod +x "$dst_dir/gen_snapshot"
             strip --strip-unneeded "$dst_dir/gen_snapshot" || true
-            file "$dst_dir/gen_snapshot" | grep -q "ARM aarch64"
             "$dst_dir/gen_snapshot" --version
           }
 
-          install_snap "$DART_OUT/ProductARM64/gen_snapshot" "android-arm64-release"
-          install_snap "$DART_OUT/ReleaseARM64/gen_snapshot" "android-arm64-profile"
-          install_snap "$DART_OUT/ProductX64/gen_snapshot"   "android-x64-release"
-          install_snap "$DART_OUT/ReleaseX64/gen_snapshot"   "android-x64-profile"
+          install_snap "ProductARM64" "android-arm64-release"
+          install_snap "ReleaseARM64" "android-arm64-profile"
+          install_snap "ProductX64"   "android-x64-release"
+          install_snap "ReleaseX64"   "android-x64-profile"
 
       - name: Package as pacman archive (.pkg.tar.zst)
         run: |
