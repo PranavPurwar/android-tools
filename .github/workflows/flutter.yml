@@ -121,7 +121,7 @@ jobs:
         run: |
           mkdir -p dist pkgroot/opt pkgroot/usr/bin pkgroot/etc/profile.d
 
-          RAW_VER=$(cat flutter/version)
+          RAW_VER=$(python3 -c "import json; print(json.load(open('flutter/bin/cache/flutter.version.json'))['flutterVersion'])")
           # Pacman pkgver cannot contain '-' or whitespace
           PKGVER=$(echo "$RAW_VER" | tr '-' '.' | tr -d '[:space:]')
           echo "$RAW_VER" > dist/version.txt
