@@ -1,0 +1,216 @@
+name: Build ARM64 glibc Android build-tools (31+ & Canary)
+
+on:
+  schedule:
+    # Runs every Sunday at 02:00 UTC
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      min_major:
+        description: 'Minimum build-tools major version to include'
+        required: false
+        default: '31'
+
+permissions:
+  contents: write
+
+jobs:
+  repackage-build-tools:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl unzip zip python3
+
+      - name: Repackage build-tools (31+ including minor & canary) and generate repository2-3.xml
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIN_MAJOR: ${{ inputs.min_major || '31' }}
+          RELEASE_TAG: arm64-build-tools
+        run: |
+          python3 - <<'EOF'
+          import hashlib
+          import io
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TAG = os.environ["RELEASE_TAG"]
+          MIN_MAJOR = int(os.environ["MIN_MAJOR"])
+          GH_TOKEN = os.environ["GH_TOKEN"]
+
+          UPSTREAM_ARM_REPO = "Commit451/android-arm-build-tools"
+          TOOLS = ["aapt2", "aidl", "zipalign", "split-select"]
+          GOOGLE_BASE = "https://dl.google.com/android/repository/"
+          RELEASE_BASE = f"https://github.com/{REPO}/releases/download/{TAG}/"
+
+          os.makedirs("dist", exist_ok=True)
+          os.makedirs("arm-bins", exist_ok=True)
+
+          def http_get(url, gh_auth=False):
+              req = urllib.request.Request(url)
+              if gh_auth and GH_TOKEN:
+                  req.add_header("Authorization", f"Bearer {GH_TOKEN}")
+                  req.add_header("Accept", "application/vnd.github+json")
+              with urllib.request.urlopen(req) as resp:
+                  return resp.read()
+
+          def parse_ver_tuple(ver_str):
+              nums = [int(x) for x in re.findall(r"\d+", ver_str)]
+              while len(nums) < 3:
+                  nums.append(0)
+              return tuple(nums[:3])
+
+          # 1. Discover and download all available Commit451 ARM64 binary releases
+          releases = json.loads(
+              http_get(f"https://api.github.com/repos/{UPSTREAM_ARM_REPO}/releases?per_page=100", gh_auth=True)
+          )
+          arm_versions = {}
+          for rel in releases:
+              tag = rel.get("tag_name", "")
+              if not tag.startswith("platform-tools-"):
+                  continue
+              ver = tag.removeprefix("platform-tools-")
+              ver_dir = os.path.join("arm-bins", ver)
+              os.makedirs(ver_dir, exist_ok=True)
+              ok = True
+              for tool in TOOLS:
+                  out_path = os.path.join(ver_dir, tool)
+                  url = f"https://github.com/{UPSTREAM_ARM_REPO}/releases/download/{tag}/{tool}"
+                  try:
+                      with open(out_path, "wb") as f:
+                          f.write(http_get(url))
+                      os.chmod(out_path, 0o755)
+                  except Exception as e:
+                      print(f"Skipping {tag} (missing {tool}): {e}")
+                      ok = False
+                      break
+              if ok:
+                  arm_versions[ver] = ver_dir
+
+          if not arm_versions:
+              raise RuntimeError("No ARM64 build-tools binaries found from Commit451.")
+
+          sorted_arm_vers = sorted(arm_versions.keys(), key=parse_ver_tuple)
+          print("Available ARM64 binary sets:", sorted_arm_vers)
+
+          def pick_arm_dir(target_ver):
+              if target_ver in arm_versions:
+                  return arm_versions[target_ver], target_ver
+              target_tuple = parse_ver_tuple(target_ver)
+              # For older versions (e.g. 31-34), use the oldest available (e.g. 35.0.1)
+              if target_tuple < parse_ver_tuple(sorted_arm_vers[0]):
+                  return arm_versions[sorted_arm_vers[0]], sorted_arm_vers[0]
+              # Otherwise pick the highest available <= target, or newest overall
+              candidates = [v for v in sorted_arm_vers if parse_ver_tuple(v) <= target_tuple]
+              chosen = candidates[-1] if candidates else sorted_arm_vers[-1]
+              return arm_versions[chosen], chosen
+
+          # 2. Download Google's repository2-3.xml while preserving XML namespaces
+          xml_bytes = http_get(GOOGLE_BASE + "repository2-3.xml")
+          for _, (prefix, uri) in ET.iterparse(io.BytesIO(xml_bytes), events=["start-ns"]):
+              ET.register_namespace(prefix, uri)
+          root = ET.fromstring(xml_bytes)
+
+          # 3. Repackage every build-tools;* with major >= MIN_MAJOR (stable, minor, rc, canary)
+          processed = 0
+          for pkg in root.findall(".//{*}remotePackage"):
+              pkg_path = pkg.attrib.get("path", "")
+
+              # Rewrite all relative Google URLs to absolute so platforms/sources/etc. keep working
+              for archive in pkg.findall(".//{*}archive"):
+                  complete = archive.find("{*}complete")
+                  if complete is None:
+                      continue
+                  url_el = complete.find("{*}url")
+                  if url_el is not None and url_el.text and not url_el.text.startswith("http"):
+                      url_el.text = GOOGLE_BASE + url_el.text
+
+              if not pkg_path.startswith("build-tools;"):
+                  continue
+
+              major_el = pkg.find("{*}revision/{*}major")
+              if major_el is None or int(major_el.text) < MIN_MAJOR:
+                  continue
+
+              ver = pkg_path.split(";", 1)[1]
+              safe_ver = re.sub(r"[^A-Za-z0-9._-]", "_", ver)
+
+              for archive in pkg.findall(".//{*}archive"):
+                  if archive.findtext("{*}host-os") != "linux":
+                      continue
+                  complete = archive.find("{*}complete")
+                  url_el = complete.find("{*}url")
+                  google_zip_url = url_el.text
+
+                  arm_dir, arm_ver = pick_arm_dir(ver)
+                  print(f"=== Repackaging {pkg_path} (using ARM64 bins from {arm_ver}) ===")
+
+                  stage_dir = "stage"
+                  shutil.rmtree(stage_dir, ignore_errors=True)
+                  os.makedirs(stage_dir, exist_ok=True)
+                  tmp_zip = "bt.zip"
+
+                  with open(tmp_zip, "wb") as f:
+                      f.write(http_get(google_zip_url))
+                  subprocess.run(["unzip", "-q", tmp_zip, "-d", stage_dir], check=True)
+                  os.remove(tmp_zip)
+
+                  entries = [d for d in os.listdir(stage_dir) if os.path.isdir(os.path.join(stage_dir, d))]
+                  top_dir_name = entries[0]
+                  top_dir = os.path.join(stage_dir, top_dir_name)
+
+                  for tool in TOOLS:
+                      shutil.copy2(os.path.join(arm_dir, tool), os.path.join(top_dir, tool))
+
+                  # Smoke-test native ARM64 execution
+                  subprocess.run([os.path.join(top_dir, "aapt2"), "version"], check=True)
+
+                  out_name = f"build-tools-{safe_ver}-linux-aarch64.zip"
+                  out_path = os.path.abspath(os.path.join("dist", out_name))
+                  subprocess.run(["zip", "-qr", out_path, top_dir_name], cwd=stage_dir, check=True)
+
+                  # Update repository2-3.xml entry with new size, SHA-1, and GitHub Release URL
+                  sha1 = hashlib.sha1()
+                  with open(out_path, "rb") as f:
+                      for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                          sha1.update(chunk)
+
+                  complete.find("{*}size").text = str(os.path.getsize(out_path))
+                  cs = complete.find("{*}checksum")
+                  cs.attrib["type"] = "sha1"
+                  cs.text = sha1.hexdigest()
+                  url_el.text = RELEASE_BASE + out_name
+
+                  # Remove <host-arch> so sdkmanager on aarch64 does not filter it out
+                  host_arch = archive.find("{*}host-arch")
+                  if host_arch is not None:
+                      archive.remove(host_arch)
+
+                  processed += 1
+
+          print(f"Total build-tools packages repackaged: {processed}")
+          ET.ElementTree(root).write("dist/repository2-3.xml", encoding="utf-8", xml_declaration=True)
+          EOF
+
+      - name: Upload repository2-3.xml artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository2-3-xml
+          path: dist/repository2-3.xml
+          retention-days: 14
+
+      - name: Publish zips and repository2-3.xml to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: arm64-build-tools
+          name: ARM64 glibc Android build-tools (31+ & Canary)
+          files: dist/*
