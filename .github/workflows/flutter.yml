@@ -1,0 +1,183 @@
+name: Build Flutter & ARM64 gen_snapshot
+
+on:
+  schedule:
+    # Runs every Sunday at 02:00 UTC
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Flutter channel (stable, beta, main)'
+        required: false
+        default: 'stable'
+
+permissions:
+  contents: write
+
+jobs:
+  build-flutter-arm64:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 180
+
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld cmake ninja-build git curl unzip zip \
+            xz-utils zstd libarchive-tools python3 libglu1-mesa file patchelf
+
+      - name: Clone Flutter SDK & precache artifacts
+        env:
+          CHANNEL: ${{ inputs.channel || 'stable' }}
+        run: |
+          git clone --depth 1 --branch "$CHANNEL" https://github.com/flutter/flutter.git flutter
+          export PATH="$PWD/flutter/bin:$PATH"
+          export FLUTTER_SUPPRESS_ANALYTICS=true
+
+          flutter --version
+          flutter precache --android --linux --no-ios --no-macos --no-windows --no-fuchsia --no-web
+
+      - name: Resolve exact Dart SDK revision from Flutter DEPS
+        id: dart_rev
+        run: |
+          DEPS_FILE="flutter/DEPS"
+          [ -f "flutter/engine/src/flutter/DEPS" ] && DEPS_FILE="flutter/engine/src/flutter/DEPS"
+
+          DART_REV=$(python3 -c "
+          import re
+          text = open('$DEPS_FILE').read()
+          m = re.search(r\"'dart_revision'\s*:\s*'([0-9a-f]{40})'\", text)
+          assert m, 'dart_revision not found in $DEPS_FILE'
+          print(m.group(1))
+          ")
+          echo "rev=$DART_REV" >> "$GITHUB_OUTPUT"
+          echo "Resolved Dart SDK revision: $DART_REV"
+
+      - name: Sync Dart SDK at pinned revision
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
+          export PATH="$PWD/depot_tools:$PATH"
+
+          mkdir -p dart-workspace && cd dart-workspace
+          cat > .gclient <<EOF
+          solutions = [
+            {
+              "name": "sdk",
+              "url": "https://dart.googlesource.com/sdk.git@${{ steps.dart_rev.outputs.rev }}",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+            },
+          ]
+          EOF
+          gclient sync --no-history --shallow
+
+      - name: Build native ARM64 gen_snapshot (release & profile for android-arm64 and android-x64)
+        working-directory: dart-workspace/sdk
+        run: |
+          export PATH="$PWD/../../depot_tools:$PATH"
+
+          # release = Dart 'product' mode; profile = Dart 'release' mode
+          python3 tools/build.py --no-goma --mode=product --arch=arm64 gen_snapshot
+          python3 tools/build.py --no-goma --mode=release --arch=arm64 gen_snapshot
+          python3 tools/build.py --no-goma --mode=product --arch=x64 gen_snapshot
+          python3 tools/build.py --no-goma --mode=release --arch=x64 gen_snapshot
+
+      - name: Install gen_snapshot into Flutter engine cache & verify
+        run: |
+          ENGINE_CACHE="$PWD/flutter/bin/cache/artifacts/engine"
+          DART_OUT="$PWD/dart-workspace/sdk/out"
+
+          install_snap() {
+            local src="$1"
+            local dst_dir="$ENGINE_CACHE/$2/linux-arm64"
+            mkdir -p "$dst_dir"
+            cp "$src" "$dst_dir/gen_snapshot"
+            chmod +x "$dst_dir/gen_snapshot"
+            strip --strip-unneeded "$dst_dir/gen_snapshot" || true
+            file "$dst_dir/gen_snapshot" | grep -q "ARM aarch64"
+            "$dst_dir/gen_snapshot" --version
+          }
+
+          install_snap "$DART_OUT/ProductARM64/gen_snapshot" "android-arm64-release"
+          install_snap "$DART_OUT/ReleaseARM64/gen_snapshot" "android-arm64-profile"
+          install_snap "$DART_OUT/ProductX64/gen_snapshot"   "android-x64-release"
+          install_snap "$DART_OUT/ReleaseX64/gen_snapshot"   "android-x64-profile"
+
+      - name: Package as pacman archive (.pkg.tar.zst)
+        run: |
+          mkdir -p dist pkgroot/opt pkgroot/usr/bin pkgroot/etc/profile.d
+
+          RAW_VER=$(cat flutter/version)
+          # Pacman pkgver cannot contain '-' or whitespace
+          PKGVER=$(echo "$RAW_VER" | tr '-' '.' | tr -d '[:space:]')
+          echo "$RAW_VER" > dist/version.txt
+
+          # Stage Flutter SDK into /opt/flutter
+          mv flutter pkgroot/opt/flutter
+          ln -s /opt/flutter/bin/flutter pkgroot/usr/bin/flutter
+
+          cat > pkgroot/etc/profile.d/flutter.sh <<'EOF'
+          export FLUTTER_ROOT=/opt/flutter
+          export PATH="$PATH:/opt/flutter/bin"
+          EOF
+          chmod 644 pkgroot/etc/profile.d/flutter.sh
+
+          INSTALLED_SIZE=$(du -sb pkgroot | awk '{print $1}')
+          BUILDDATE=$(date +%s)
+
+          cat > pkgroot/.PKGINFO <<EOF
+          pkgname = flutter
+          pkgbase = flutter
+          pkgver = ${PKGVER}-1
+          pkgdesc = Flutter SDK with native ARM64 gen_snapshot
+          url = https://flutter.dev
+          builddate = ${BUILDDATE}
+          packager = Cosmic IDE CI
+          size = ${INSTALLED_SIZE}
+          arch = aarch64
+          license = BSD-3-Clause
+          depend = git
+          depend = curl
+          depend = unzip
+          depend = xz
+          depend = glu
+          optdepend = dart: system Dart SDK
+          optdepend = clang: Linux desktop builds
+          optdepend = cmake: Linux desktop builds
+          optdepend = ninja: Linux desktop builds
+          optdepend = gtk3: Linux desktop builds
+          EOF
+
+          # Generate .MTREE and pack with metadata files first
+          (
+            cd pkgroot
+            LANG=C bsdtar -czf .MTREE --format=mtree \
+              --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
+              --uid 0 --gid 0 \
+              .PKGINFO opt usr etc
+
+            LANG=C bsdtar --uid 0 --gid 0 -cf - .PKGINFO .MTREE opt usr etc \
+              | zstd -T0 -19 -o ../dist/flutter-aarch64.pkg.tar.zst
+          )
+
+          (cd dist && sha256sum flutter-aarch64.pkg.tar.zst > sha256sums.txt)
+          ls -lh dist/
+
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: latest
+          name: Flutter SDK (Linux ARM64)
+          make_latest: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          working_directory: dist
+          files: |
+            flutter-aarch64.pkg.tar.zst
+            version.txt
+            sha256sums.txt
